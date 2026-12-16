@@ -6,198 +6,414 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-iso
+  cancel-in-progress: false
+
 jobs:
-  build-iso:
-    runs-on: ubuntu-latest
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      ISO_NAME: macwin-os-amd64.iso
+
     steps:
       - name: Free runner disk space
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          docker system prune -af
-          df -h
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/share/swift
+          sudo docker system prune --all --force
+          df -h /
 
-      - name: Create ISO builder script
+      - name: Write the build script
         run: |
-          cat <<'INNEREOF' > inner-build.sh
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/macwin"
+          cat > "${RUNNER_TEMP}/macwin/build.sh" <<'BUILD_SCRIPT'
           #!/bin/bash
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
           export TERM=xterm
+          # The WhiteSur GTK installer exits silently (status 2) if USER is unset.
+          export USER=root
+          export HOME=/root
 
-          echo "==> [1/6] Installing Debian Bookworm live-build & theme tools..."
+          # Pinned upstream versions. Bump these deliberately.
+          GTK_REF=2026-09-10
+          ICON_REF=2026-09-10
+          CURSOR_COMMIT=e190baf618ed95ee217d2fd45589bd309b37672b
+          WINETRICKS_REF=20260125
+
+          # ---------------------------------------------------------------
+          # 1. Builder dependencies (sudo is required by the GTK installer)
+          # ---------------------------------------------------------------
           apt-get update
           apt-get install -y --no-install-recommends \
-            live-build debootstrap squashfs-tools xorriso isolinux syslinux-common \
-            grub-pc-bin grub-efi-amd64-bin mtools dosfstools ca-certificates curl git \
-            sassc libglib2.0-dev-bin libxml2-utils
+            live-build debootstrap ca-certificates curl git sudo procps \
+            sassc libglib2.0-dev-bin libxml2-utils gtk-update-icon-cache \
+            xorriso
 
-          mkdir -p /build && cd /build
+          BUILD=/work/live
+          rm -rf "$BUILD"
+          mkdir -p "$BUILD"
+          cd "$BUILD"
 
-          echo "==> [2/6] Configuring live-build (Debian 12 Bookworm, BIOS + UEFI)..."
-          lb config \
-            --architecture amd64 \
+          INC="$BUILD/config/includes.chroot"
+          mkdir -p auto config/package-lists config/hooks/normal
+          mkdir -p "$INC/usr/share/themes" "$INC/usr/share/icons"
+
+          # ---------------------------------------------------------------
+          # 2. Themes, built in the builder container (never in the chroot)
+          # ---------------------------------------------------------------
+          SRC=/tmp/theme-src
+          rm -rf "$SRC"
+          mkdir -p "$SRC"
+          git clone --depth=1 --branch "$GTK_REF" \
+            https://github.com/vinceliuice/WhiteSur-gtk-theme.git "$SRC/gtk"
+          git clone --depth=1 --branch "$ICON_REF" \
+            https://github.com/vinceliuice/WhiteSur-icon-theme.git "$SRC/icons"
+          git clone https://github.com/vinceliuice/WhiteSur-cursors.git "$SRC/cursors"
+          git -C "$SRC/cursors" checkout --quiet "$CURSOR_COMMIT"
+
+          "$SRC/gtk/install.sh" -d "$INC/usr/share/themes" -c light -c dark
+          "$SRC/icons/install.sh" -d "$INC/usr/share/icons"
+          # The cursor installer has no --dest option and copies ./dist, so run
+          # it from its own directory and copy the result into the image.
+          (cd "$SRC/cursors" && ./install.sh)
+          cp -a /usr/share/icons/WhiteSur-cursors "$INC/usr/share/icons/"
+
+          for dir in \
+            themes/WhiteSur-Light themes/WhiteSur-Dark \
+            icons/WhiteSur icons/WhiteSur-light icons/WhiteSur-dark \
+            icons/WhiteSur-cursors/cursors; do
+            test -d "$INC/usr/share/$dir" || { echo "Missing theme dir: $dir"; exit 1; }
+          done
+
+          # Light-colored logo for the menu button, readable in both modes.
+          test -e "$INC/usr/share/icons/WhiteSur-dark/places/24/start-here.svg"
+
+          for mode in light dark; do
+            Mode="${mode^}"
+            install -D -m 0644 "$INC/usr/share/themes/WhiteSur-${Mode}/plank/dock.theme" \
+              "$INC/usr/share/plank/themes/macwin-${mode}/dock.theme"
+          done
+
+          # Newer winetricks than Bookworm ships: the packaged one has stale
+          # checksums for Microsoft downloads such as vcrun2022.
+          mkdir -p "$INC/usr/local/bin"
+          curl -fsSL --retry 3 -o "$INC/usr/local/bin/winetricks" \
+            "https://raw.githubusercontent.com/Winetricks/winetricks/${WINETRICKS_REF}/src/winetricks"
+          chmod 0755 "$INC/usr/local/bin/winetricks"
+
+          # ---------------------------------------------------------------
+          # 3. live-build configuration
+          # ---------------------------------------------------------------
+          cat > auto/config <<'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          lb config noauto \
+            --mode debian \
             --distribution bookworm \
+            --architectures amd64 \
+            --linux-flavours amd64 \
             --archive-areas "main contrib non-free non-free-firmware" \
-            --debian-installer false \
-            --bootappend-live "boot=live components quiet splash locales=en_US.UTF-8 keyboard-layouts=us" \
-            --iso-application "MacWin OS" \
-            --iso-volume "MACWIN_OS" \
-            --memtest none \
-            --win32-loader false \
-            --apt-recommends true \
             --binary-images iso-hybrid \
             --bootloaders "syslinux,grub-efi" \
-            --compression xz
+            --chroot-squashfs-compression-type xz \
+            --compression xz \
+            --debian-installer none \
+            --apt-recommends true \
+            --security true \
+            --updates true \
+            --firmware-chroot false \
+            --memtest none \
+            --iso-volume "MACWIN_OS" \
+            --iso-application "MacWin OS" \
+            --bootappend-live "boot=live components quiet splash username=user hostname=macwin" \
+            "${@}"
+          EOF
+          chmod +x auto/config
 
-          echo "==> [3/6] Pre-building WhiteSur macOS GTK, Icons & Cursors..."
-          THEME_DIR="/build/config/includes.chroot/usr/share/themes"
-          ICON_DIR="/build/config/includes.chroot/usr/share/icons"
-          mkdir -p "$THEME_DIR" "$ICON_DIR" /tmp/theme-build
-
-          cd /tmp/theme-build
-
-          git clone --depth=1 https://github.com/vinceliuice/WhiteSur-gtk-theme.git
-          (cd WhiteSur-gtk-theme && ./install.sh -d "$THEME_DIR" -c Dark -c Light)
-
-          git clone --depth=1 https://github.com/vinceliuice/WhiteSur-icon-theme.git
-          (cd WhiteSur-icon-theme && ./install.sh -d "$ICON_DIR")
-
-          git clone --depth=1 https://github.com/vinceliuice/WhiteSur-cursors.git
-          mkdir -p "$ICON_DIR/WhiteSur-cursors"
-          cp -r WhiteSur-cursors/dist/* "$ICON_DIR/WhiteSur-cursors/"
-
-          ls -la "$THEME_DIR" "$ICON_DIR"
-          test -d "$THEME_DIR/WhiteSur-Dark"
-          test -d "$ICON_DIR/WhiteSur-dark"
-          test -d "$ICON_DIR/WhiteSur-cursors"
-          rm -rf /tmp/theme-build
-
-          cd /build
-
-          echo "==> [4/6] Defining OS packages & chroot hooks..."
-          mkdir -p config/package-lists config/hooks/live
-          cat <<'PKGS' > config/package-lists/macwin.list.chroot
-          # Live boot & core system
+          cat > config/package-lists/macwin.list.chroot <<'EOF'
           live-boot
           live-config
           live-config-systemd
-          systemd-sysv
+          user-setup
           sudo
-          network-manager
-          network-manager-gnome
-          firmware-linux-free
-          zram-tools
-
-          # Graphical stack (prevents text-only boot)
+          systemd-sysv
+          dbus-x11
           xorg
           xserver-xorg-video-all
           xserver-xorg-input-all
           lightdm
           lightdm-gtk-greeter
-          dbus-x11
-          mesa-utils
-          libgl1-mesa-dri
-
-          # macOS-style desktop base
           xfce4
-          xfce4-goodies
+          xfce4-terminal
           xfce4-whiskermenu-plugin
-          plank
-          rofi
-          thunar-archive-plugin
-          file-roller
-          pavucontrol
-          pulseaudio
-          firefox-esr
+          xfce4-pulseaudio-plugin
+          xfce4-notifyd
+          xfce4-power-manager
+          thunar
+          thunar-volman
+          gvfs
+          gvfs-backends
           mousepad
-          ristretto
-          fonts-noto
-          fonts-dejavu
-          fonts-liberation
+          file-roller
+          plank
+          dconf-cli
           gtk2-engines-murrine
           gtk2-engines-pixbuf
-          libgtk-3-bin
+          pulseaudio
+          pavucontrol
+          network-manager
+          network-manager-gnome
+          firefox-esr
+          zram-tools
+          zstd
+          desktop-file-utils
+          fonts-dejavu
+          fonts-liberation
+          spice-vdagent
+          open-vm-tools-desktop
+          firmware-linux-free
+          firmware-linux-nonfree
+          firmware-misc-nonfree
+          firmware-iwlwifi
+          firmware-realtek
+          firmware-atheros
+          firmware-brcm80211
+          EOF
 
-          # Wine helpers
-          curl
-          ca-certificates
-          cabextract
-          p7zip-full
-          zenity
-          unzip
-          wget
-          PKGS
+          # ---------------------------------------------------------------
+          # 4. Chroot hooks
+          # ---------------------------------------------------------------
+          cat > config/hooks/normal/0500-wine.hook.chroot <<'EOF'
+          #!/bin/bash
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          dpkg --add-architecture i386
+          apt-get update
+          apt-get install -y \
+            wine wine64 wine32:i386 libwine fonts-wine \
+            winetricks cabextract p7zip-full zenity
+          command -v wine
+          command -v winecfg
+          command -v wineboot
+          EOF
 
-          cat <<'HOOK1' > config/hooks/live/0100-install-wine.hook.chroot
+          cat > config/hooks/normal/0600-system.hook.chroot <<'EOF'
           #!/bin/bash
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
 
-          dpkg --add-architecture i386
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            wine wine64 wine32:i386 libwine fonts-wine winetricks
-          HOOK1
-          chmod +x config/hooks/live/0100-install-wine.hook.chroot
-
-          cat <<'HOOK2' > config/hooks/live/0200-system-setup.hook.chroot
-          #!/bin/bash
-          set -euo pipefail
-
-          cat <<'ZRAM' > /etc/default/zramswap
+          cat > /etc/default/zramswap <<'ZRAM'
           ALGO=zstd
           PERCENT=50
           ZRAM
 
-          gtk-update-icon-cache -f /usr/share/icons/WhiteSur-dark || true
+          systemctl enable zramswap.service
           systemctl enable lightdm.service
           systemctl enable NetworkManager.service
+          ln -sf /lib/systemd/system/lightdm.service /etc/systemd/system/display-manager.service
+          echo /usr/sbin/lightdm > /etc/X11/default-display-manager
           systemctl set-default graphical.target
-          HOOK2
-          chmod +x config/hooks/live/0200-system-setup.hook.chroot
 
-          echo "==> [5/6] Pre-configuring macOS layout & Windows 11 app runner..."
-          SKEL="config/includes.chroot/etc/skel"
+          dconf update
+          update-desktop-database /usr/share/applications
+          EOF
+          chmod +x config/hooks/normal/*.hook.chroot
+
+          # ---------------------------------------------------------------
+          # 5. System files
+          # ---------------------------------------------------------------
           mkdir -p \
-            "$SKEL/.config/xfce4/xfconf/xfce-perchannel-xml" \
-            "$SKEL/.config/autostart" \
-            "$SKEL/.config/plank/dock1/launchers" \
-            "config/includes.chroot/etc/lightdm/lightdm.conf.d" \
-            "config/includes.chroot/usr/local/bin" \
-            "config/includes.chroot/usr/share/applications"
+            "$INC/etc/lightdm/lightdm.conf.d" \
+            "$INC/etc/lightdm/lightdm-gtk-greeter.conf.d" \
+            "$INC/etc/dconf/profile" \
+            "$INC/etc/dconf/db/local.d" \
+            "$INC/usr/share/applications"
 
-          cat <<'LDM' > config/includes.chroot/etc/lightdm/lightdm.conf.d/50-macwin.conf
+          cat > "$INC/etc/lightdm/lightdm.conf.d/50-macwin.conf" <<'EOF'
           [Seat:*]
+          autologin-user=user
+          autologin-user-timeout=0
+          autologin-session=xfce
           user-session=xfce
-          LDM
+          greeter-session=lightdm-gtk-greeter
+          EOF
 
-          cat <<'XSET' > "$SKEL/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml"
-          <?xml version="1.0" encoding="UTF-8"?>
-          <channel name="xsettings" version="1.0">
-            <property name="Net" type="empty">
-              <property name="ThemeName" type="string" value="WhiteSur-Dark"/>
-              <property name="IconThemeName" type="string" value="WhiteSur-dark"/>
-            </property>
-            <property name="Gtk" type="empty">
-              <property name="CursorThemeName" type="string" value="WhiteSur-cursors"/>
-              <property name="FontName" type="string" value="Noto Sans 10"/>
-            </property>
-          </channel>
-          XSET
+          cat > "$INC/etc/lightdm/lightdm-gtk-greeter.conf.d/50-macwin.conf" <<'EOF'
+          [greeter]
+          theme-name=WhiteSur-Dark
+          icon-theme-name=WhiteSur-dark
+          cursor-theme-name=WhiteSur-cursors
+          background=#1e3a5f
+          EOF
 
-          cat <<'XFWM' > "$SKEL/.config/xfce4/xfconf/xfce-perchannel-xml/xfwm4.xml"
-          <?xml version="1.0" encoding="UTF-8"?>
-          <channel name="xfwm4" version="1.0">
-            <property name="general" type="empty">
-              <property name="theme" type="string" value="WhiteSur-Dark"/>
-              <property name="button_layout" type="string" value="CHM|O"/>
-              <property name="use_compositing" type="bool" value="true"/>
-              <property name="title_alignment" type="string" value="center"/>
-            </property>
-          </channel>
-          XFWM
+          cat > "$INC/etc/dconf/profile/user" <<'EOF'
+          user-db:user
+          system-db:local
+          EOF
 
-          cat <<'PANEL' > "$SKEL/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml"
+          cat > "$INC/etc/dconf/db/local.d/00-macwin" <<'EOF'
+          [net/launchpad/plank/docks/dock1]
+          dock-items=['firefox.dockitem', 'thunar.dockitem', 'terminal.dockitem', 'win11-setup.dockitem']
+          theme='macwin-light'
+          position='bottom'
+          alignment='center'
+          icon-size=48
+          hide-mode='intelligent'
+          zoom-enabled=true
+          zoom-percent=140
+          EOF
+
+          cat > "$INC/usr/local/bin/win11-setup" <<'EOF'
+          #!/bin/bash
+          # Prepares a per-user 64-bit Wine prefix in Windows 11 mode.
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          export WINEPREFIX="${HOME}/.wine"
+          export WINEARCH=win64
+          export WINEDEBUG=-all
+          LOG="${HOME}/win11-setup.log"
+
+          wait_wine() {
+            local server
+            server="$(command -v wineserver || echo /usr/lib/wine/wineserver)"
+            "$server" -w
+          }
+
+          set_windows_version() {
+            winecfg /v win11 || winecfg /v win10
+            wait_wine
+          }
+
+          run_steps() {
+            echo "# Creating the 64-bit Wine environment..."
+            # Skip the Mono and Gecko download prompts during first boot.
+            WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init >>"$LOG" 2>&1
+            wait_wine
+            echo "# Selecting Windows 11 mode..."
+            set_windows_version >>"$LOG" 2>&1
+            echo "# Installing Microsoft core fonts (download)..."
+            winetricks -q corefonts >>"$LOG" 2>&1
+            echo "# Installing Visual C++ 2015-2022 runtime (download)..."
+            winetricks -q vcrun2022 >>"$LOG" 2>&1
+            set_windows_version >>"$LOG" 2>&1
+          }
+
+          if [ "$(id -u)" -eq 0 ]; then
+            zenity --error --text="Run Win11 Setup as a normal user, not as root." || true
+            exit 1
+          fi
+
+          if [ "${1:-}" = "--run" ]; then
+            run_steps
+            exit 0
+          fi
+
+          exec 9>"${XDG_RUNTIME_DIR:-/tmp}/win11-setup.lock"
+          if ! flock -n 9; then
+            zenity --info --text="Win11 Setup is already running." || true
+            exit 0
+          fi
+
+          free_kb="$(df -Pk "$HOME" | awk 'NR==2 {print $4}')"
+          if [ "$free_kb" -lt 2500000 ]; then
+            zenity --question --width=420 --text="Less than 2.5 GB is free. A live session stores files in RAM, so setup may run out of space. Use a VM with 4 GB RAM or more.\n\nContinue anyway?" || exit 0
+          fi
+
+          : >"$LOG"
+          if "$0" --run | zenity --progress --pulsate --auto-close --no-cancel \
+              --title="Win11 Setup" --width=420 --text="Starting..."; then
+            zenity --info --width=360 --text="Windows app support is ready.\nDouble-click any .exe or .msi file to run it." || true
+          else
+            zenity --error --width=420 --text="Setup failed. Check your internet connection.\nDetails: $LOG" || true
+            exit 1
+          fi
+          EOF
+
+          cat > "$INC/usr/local/bin/macwin-open" <<'EOF'
+          #!/bin/bash
+          # Opens Windows installers and programs with Wine.
+          set -euo pipefail
+          file="${1:?usage: macwin-open FILE}"
+          case "${file,,}" in
+            *.msi) exec wine msiexec /i "$file" ;;
+            *) exec wine start /unix "$file" ;;
+          esac
+          EOF
+
+          cat > "$INC/usr/local/bin/macwin-theme" <<'EOF'
+          #!/bin/bash
+          # Switches the whole desktop between light and dark.
+          set -euo pipefail
+          case "${1:-toggle}" in
+            light) mode=light ;;
+            dark) mode=dark ;;
+            toggle)
+              if [ "$(xfconf-query -c xsettings -p /Net/ThemeName)" = "WhiteSur-Light" ]; then
+                mode=dark
+              else
+                mode=light
+              fi
+              ;;
+            *) echo "usage: macwin-theme [light|dark|toggle]" >&2; exit 2 ;;
+          esac
+          Mode="${mode^}"
+          xfconf-query -c xsettings -p /Net/ThemeName -s "WhiteSur-${Mode}"
+          xfconf-query -c xsettings -p /Net/IconThemeName -s "WhiteSur-${mode}"
+          xfconf-query -c xfwm4 -p /general/theme -s "WhiteSur-${Mode}"
+          dconf write /net/launchpad/plank/docks/dock1/theme "'macwin-${mode}'"
+          EOF
+
+          chmod 0755 "$INC/usr/local/bin/win11-setup" \
+            "$INC/usr/local/bin/macwin-open" "$INC/usr/local/bin/macwin-theme"
+
+          cat > "$INC/usr/share/applications/win11-setup.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Win11 Setup
+          Comment=Prepare Windows app support
+          Exec=/usr/local/bin/win11-setup
+          Icon=wine
+          Terminal=false
+          Categories=System;
+          EOF
+
+          cat > "$INC/usr/share/applications/macwin-open.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Run Windows Program
+          Exec=/usr/local/bin/macwin-open %f
+          Icon=wine
+          Terminal=false
+          NoDisplay=true
+          MimeType=application/x-ms-dos-executable;application/x-msdownload;application/vnd.microsoft.portable-executable;application/x-msi;application/x-ms-installer;
+          EOF
+
+          cat > "$INC/usr/share/applications/macwin-theme.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Toggle Light or Dark
+          Exec=/usr/local/bin/macwin-theme toggle
+          Icon=preferences-desktop-theme
+          Terminal=false
+          Categories=Settings;
+          EOF
+
+          # ---------------------------------------------------------------
+          # 6. /etc/skel: the macOS-style layout for the live user
+          # ---------------------------------------------------------------
+          SKEL="$INC/etc/skel"
+          XFCONF="$SKEL/.config/xfce4/xfconf/xfce-perchannel-xml"
+          mkdir -p "$XFCONF" "$SKEL/.config/autostart" \
+            "$SKEL/.config/plank/dock1/launchers" "$SKEL/.config/gtk-3.0" \
+            "$SKEL/.icons/default"
+
+          cat > "$XFCONF/xfce4-panel.xml" <<'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <channel name="xfce4-panel" version="1.0">
             <property name="configver" type="int" value="2"/>
@@ -205,9 +421,10 @@ jobs:
               <value type="int" value="1"/>
               <property name="panel-1" type="empty">
                 <property name="position" type="string" value="p=6;x=0;y=0"/>
-                <property name="length" type="uint" value="100"/>
                 <property name="position-locked" type="bool" value="true"/>
+                <property name="length" type="uint" value="100"/>
                 <property name="size" type="uint" value="28"/>
+                <property name="icon-size" type="uint" value="16"/>
                 <property name="plugin-ids" type="array">
                   <value type="int" value="1"/>
                   <value type="int" value="2"/>
@@ -218,113 +435,157 @@ jobs:
               </property>
             </property>
             <property name="plugins" type="empty">
-              <property name="plugin-1" type="string" value="whiskermenu"/>
+              <property name="plugin-1" type="string" value="whiskermenu">
+                <property name="show-button-title" type="bool" value="false"/>
+                <property name="button-icon" type="string" value="/usr/share/icons/WhiteSur-dark/places/24/start-here.svg"/>
+              </property>
               <property name="plugin-2" type="string" value="separator">
                 <property name="expand" type="bool" value="true"/>
                 <property name="style" type="uint" value="0"/>
               </property>
-              <property name="plugin-3" type="string" value="systray"/>
-              <property name="plugin-4" type="string" value="pulseaudio"/>
-              <property name="plugin-5" type="string" value="clock"/>
+              <property name="plugin-3" type="string" value="systray">
+                <property name="square-icons" type="bool" value="true"/>
+              </property>
+              <property name="plugin-4" type="string" value="pulseaudio">
+                <property name="enable-keyboard-shortcuts" type="bool" value="true"/>
+              </property>
+              <property name="plugin-5" type="string" value="clock">
+                <property name="mode" type="uint" value="2"/>
+                <property name="digital-layout" type="uint" value="3"/>
+                <property name="digital-time-format" type="string" value="%a %d %b  %H:%M"/>
+              </property>
             </property>
           </channel>
-          PANEL
+          EOF
 
-          cat <<'PLANK' > "$SKEL/.config/autostart/plank.desktop"
+          cat > "$XFCONF/xsettings.xml" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xsettings" version="1.0">
+            <property name="Net" type="empty">
+              <property name="ThemeName" type="string" value="WhiteSur-Light"/>
+              <property name="IconThemeName" type="string" value="WhiteSur-light"/>
+            </property>
+            <property name="Gtk" type="empty">
+              <property name="CursorThemeName" type="string" value="WhiteSur-cursors"/>
+              <property name="CursorThemeSize" type="int" value="24"/>
+              <property name="DecorationLayout" type="string" value="close,minimize,maximize:menu"/>
+            </property>
+          </channel>
+          EOF
+
+          cat > "$XFCONF/xfwm4.xml" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <channel name="xfwm4" version="1.0">
+            <property name="general" type="empty">
+              <property name="theme" type="string" value="WhiteSur-Light"/>
+              <property name="button_layout" type="string" value="CHM|O"/>
+              <property name="title_alignment" type="string" value="center"/>
+              <property name="use_compositing" type="bool" value="true"/>
+              <property name="show_dock_shadow" type="bool" value="false"/>
+            </property>
+          </channel>
+          EOF
+
+          cat > "$SKEL/.config/gtk-3.0/settings.ini" <<'EOF'
+          [Settings]
+          gtk-decoration-layout=close,minimize,maximize:menu
+          EOF
+
+          cat > "$SKEL/.icons/default/index.theme" <<'EOF'
+          [Icon Theme]
+          Inherits=WhiteSur-cursors
+          EOF
+
+          cat > "$SKEL/.config/autostart/plank.desktop" <<'EOF'
           [Desktop Entry]
           Type=Application
-          Name=Plank Dock
+          Name=Plank
           Exec=plank
           OnlyShowIn=XFCE;
-          X-GNOME-Autostart-enabled=true
-          PLANK
-
-          cat <<'D1' > "$SKEL/.config/plank/dock1/launchers/firefox-esr.dockitem"
-          [PlankDockItemPreferences]
-          Launcher=file:///usr/share/applications/firefox-esr.desktop
-          D1
-          cat <<'D2' > "$SKEL/.config/plank/dock1/launchers/thunar.dockitem"
-          [PlankDockItemPreferences]
-          Launcher=file:///usr/share/applications/thunar.desktop
-          D2
-          cat <<'D3' > "$SKEL/.config/plank/dock1/launchers/xfce4-terminal.dockitem"
-          [PlankDockItemPreferences]
-          Launcher=file:///usr/share/applications/xfce4-terminal.desktop
-          D3
-          cat <<'D4' > "$SKEL/.config/plank/dock1/launchers/win11-setup.dockitem"
-          [PlankDockItemPreferences]
-          Launcher=file:///usr/share/applications/win11-setup.desktop
-          D4
-
-          cat <<'WINSETUP' > config/includes.chroot/usr/local/bin/win11-setup
-          #!/bin/bash
-          set -euo pipefail
-          export WINEARCH=win64
-          export WINEPREFIX="$HOME/.wine"
-
-          zenity --info --title="Windows 11 App Layer" \
-            --text="Initializing Windows 11 compatibility environment (~/.wine).\nThis runs once and may take 1-2 minutes." &
-
-          wineboot --init
-          wineserver -w
-          winecfg /v win11 || winecfg /v win10
-          winetricks -q corefonts vcrun2022 || true
-
-          zenity --info --title="Windows 11 App Layer Ready" \
-            --text="Setup complete! Double-click any Windows .exe or .msi file to run it."
-          WINSETUP
-          chmod +x config/includes.chroot/usr/local/bin/win11-setup
-
-          cat <<'WINSHORT' > config/includes.chroot/usr/share/applications/win11-setup.desktop
-          [Desktop Entry]
-          Name=Win11 App Setup
-          Comment=Initialize Windows 11 Wine compatibility layer
-          Exec=/usr/local/bin/win11-setup
-          Icon=wine
           Terminal=false
-          Type=Application
-          Categories=System;Utility;
-          WINSHORT
+          EOF
 
-          cat <<'WINEXEC' > config/includes.chroot/usr/share/applications/wine-exe.desktop
-          [Desktop Entry]
-          Name=Windows App Loader (Wine)
-          Exec=wine %f
-          Type=Application
-          Icon=wine
-          NoDisplay=true
-          MimeType=application/x-ms-dos-executable;application/x-msi;application/x-msdownload;
-          WINEXEC
+          dock_item() {
+            printf '[PlankDockItemPreferences]\nLauncher=file:///usr/share/applications/%s\n' "$2" \
+              > "$SKEL/.config/plank/dock1/launchers/$1.dockitem"
+          }
+          dock_item firefox firefox-esr.desktop
+          dock_item thunar thunar.desktop
+          dock_item terminal xfce4-terminal.desktop
+          dock_item win11-setup win11-setup.desktop
 
-          cat <<'MIME' > "$SKEL/.config/mimeapps.list"
+          cat > "$SKEL/.config/mimeapps.list" <<'EOF'
           [Default Applications]
-          application/x-ms-dos-executable=wine-exe.desktop
-          application/x-msi=wine-exe.desktop
-          application/x-msdownload=wine-exe.desktop
-          MIME
+          application/x-ms-dos-executable=macwin-open.desktop
+          application/x-msdownload=macwin-open.desktop
+          application/vnd.microsoft.portable-executable=macwin-open.desktop
+          application/x-msi=macwin-open.desktop
+          application/x-ms-installer=macwin-open.desktop
+          EOF
 
-          echo "==> [6/6] Building ISO..."
-          lb build
+          # ---------------------------------------------------------------
+          # 7. Build and verify
+          # ---------------------------------------------------------------
+          lb config
+          lb build 2>&1 | tee /work/build.log
 
-          ISO_FILE=$(ls -1 *.iso | head -n 1)
-          cp "$ISO_FILE" /out/macwin-os-amd64.iso
-          ls -lh /out/macwin-os-amd64.iso
-          INNEREOF
-          chmod +x inner-build.sh
+          ISO=live-image-amd64.hybrid.iso
+          test -s "$ISO"
 
-      - name: Build ISO inside Debian Bookworm container
+          # The hooks really ran and the image has what it needs.
+          test -d chroot/usr/lib/i386-linux-gnu/wine
+          test -x chroot/usr/sbin/lightdm
+          test -L chroot/etc/systemd/system/display-manager.service
+          case "$(readlink chroot/etc/systemd/system/default.target)" in
+            */graphical.target) ;;
+            *) echo "default.target is not graphical"; exit 1 ;;
+          esac
+
+          # Both BIOS and UEFI boot entries must be present.
+          xorriso -indev "$ISO" -report_el_torito plain > /tmp/eltorito.txt 2>/dev/null
+          cat /tmp/eltorito.txt
+          grep -Eq 'boot img :.*BIOS' /tmp/eltorito.txt
+          grep -Eq 'boot img :.*UEFI' /tmp/eltorito.txt
+
+          cp "$ISO" "/work/${ISO_NAME}"
+          BUILD_SCRIPT
+
+      - name: Build the ISO inside debian:bookworm
         run: |
-          mkdir -p out
-          docker run --rm --privileged \
-            -v "$PWD/inner-build.sh:/builder/inner-build.sh:ro" \
-            -v "$PWD/out:/out" \
-            debian:bookworm \
-            bash /builder/inner-build.sh
+          set -euo pipefail
+          sudo docker run --rm --privileged \
+            -e ISO_NAME="${ISO_NAME}" \
+            -v "${RUNNER_TEMP}/macwin:/work" \
+            debian:bookworm bash /work/build.sh
 
-      - name: Publish ISO to GitHub Releases
+      - name: Check size and create checksum
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/macwin"
+          size="$(stat -c %s "${ISO_NAME}")"
+          echo "ISO size: ${size} bytes"
+          if [ "${size}" -ge 2147483648 ]; then
+            echo "::error::ISO is 2 GiB or larger; GitHub Releases rejects files that big."
+            exit 1
+          fi
+          sha256sum "${ISO_NAME}" | sudo tee "${ISO_NAME}.sha256"
+
+      - name: Upload the build log if the build failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/macwin/build.log
+          if-no-files-found: ignore
+
+      - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0-${{ github.run_number }}
-          name: MacWin OS v1.0 (Build #${{ github.run_number }})
-          body: Bootable Debian 12 + WhiteSur macOS UI + Wine Windows 11 App Layer (BIOS + UEFI).
-          files: out/macwin-os-amd64.iso
+          tag_name: macwin-${{ github.run_number }}
+          name: MacWin OS build ${{ github.run_number }}
+          body: |
+            Debian 12 live ISO (amd64, BIOS and UEFI) with an XFCE macOS-style desktop and Wine.
+          fail_on_unmatched_files: true
+          files: |
+            ${{ runner.temp }}/macwin/${{ env.ISO_NAME }}
+            ${{ runner.temp }}/macwin/${{ env.ISO_NAME }}.sha256
