@@ -22,12 +22,14 @@ jobs:
           #!/bin/bash
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
+          export TERM=xterm
 
-          echo "==> [1/6] Installing Debian Bookworm live-build toolchain..."
+          echo "==> [1/6] Installing Debian Bookworm live-build & theme tools..."
           apt-get update
           apt-get install -y --no-install-recommends \
             live-build debootstrap squashfs-tools xorriso isolinux syslinux-common \
-            grub-pc-bin grub-efi-amd64-bin mtools dosfstools ca-certificates curl git
+            grub-pc-bin grub-efi-amd64-bin mtools dosfstools ca-certificates curl git \
+            sassc libglib2.0-dev-bin libxml2-utils
 
           mkdir -p /build && cd /build
 
@@ -47,7 +49,32 @@ jobs:
             --bootloaders "syslinux,grub-efi" \
             --compression xz
 
-          echo "==> [3/6] Defining OS packages..."
+          echo "==> [3/6] Pre-building WhiteSur macOS GTK, Icons & Cursors..."
+          THEME_DIR="/build/config/includes.chroot/usr/share/themes"
+          ICON_DIR="/build/config/includes.chroot/usr/share/icons"
+          mkdir -p "$THEME_DIR" "$ICON_DIR" /tmp/theme-build
+
+          cd /tmp/theme-build
+
+          git clone --depth=1 https://github.com/vinceliuice/WhiteSur-gtk-theme.git
+          (cd WhiteSur-gtk-theme && ./install.sh -d "$THEME_DIR" -c Dark -c Light)
+
+          git clone --depth=1 https://github.com/vinceliuice/WhiteSur-icon-theme.git
+          (cd WhiteSur-icon-theme && ./install.sh -d "$ICON_DIR")
+
+          git clone --depth=1 https://github.com/vinceliuice/WhiteSur-cursors.git
+          mkdir -p "$ICON_DIR/WhiteSur-cursors"
+          cp -r WhiteSur-cursors/dist/* "$ICON_DIR/WhiteSur-cursors/"
+
+          ls -la "$THEME_DIR" "$ICON_DIR"
+          test -d "$THEME_DIR/WhiteSur-Dark"
+          test -d "$ICON_DIR/WhiteSur-dark"
+          test -d "$ICON_DIR/WhiteSur-cursors"
+          rm -rf /tmp/theme-build
+
+          cd /build
+
+          echo "==> [4/6] Defining OS packages & chroot hooks..."
           mkdir -p config/package-lists config/hooks/live
           cat <<'PKGS' > config/package-lists/macwin.list.chroot
           # Live boot & core system
@@ -87,25 +114,19 @@ jobs:
           fonts-noto
           fonts-dejavu
           fonts-liberation
-
-          # Theme build deps & Wine helpers
-          git
-          curl
-          ca-certificates
-          sassc
-          libglib2.0-dev-bin
-          libgtk-3-bin
-          libxml2-utils
           gtk2-engines-murrine
           gtk2-engines-pixbuf
+          libgtk-3-bin
+
+          # Wine helpers
+          curl
+          ca-certificates
           cabextract
           p7zip-full
           zenity
           unzip
           wget
           PKGS
-
-          echo "==> [4/6] Creating chroot hooks (Wine + macOS theme + zram)..."
 
           cat <<'HOOK1' > config/hooks/live/0100-install-wine.hook.chroot
           #!/bin/bash
@@ -119,37 +140,21 @@ jobs:
           HOOK1
           chmod +x config/hooks/live/0100-install-wine.hook.chroot
 
-          cat <<'HOOK2' > config/hooks/live/0200-macos-theme.hook.chroot
+          cat <<'HOOK2' > config/hooks/live/0200-system-setup.hook.chroot
           #!/bin/bash
           set -euo pipefail
-
-          mkdir -p /tmp/theme-build && cd /tmp/theme-build
-
-          git clone --depth=1 https://github.com/vinceliuice/WhiteSur-gtk-theme.git
-          ./WhiteSur-gtk-theme/install.sh -d /usr/share/themes -c Dark -c Light
-
-          git clone --depth=1 https://github.com/vinceliuice/WhiteSur-icon-theme.git
-          ./WhiteSur-icon-theme/install.sh -d /usr/share/icons
-
-          git clone --depth=1 https://github.com/vinceliuice/WhiteSur-cursors.git
-          (cd WhiteSur-cursors && ./install.sh)
-
-          test -d /usr/share/themes/WhiteSur-Dark
-          test -d /usr/share/icons/WhiteSur-dark
-          test -d /usr/share/icons/WhiteSur-cursors
-
-          cd / && rm -rf /tmp/theme-build
 
           cat <<'ZRAM' > /etc/default/zramswap
           ALGO=zstd
           PERCENT=50
           ZRAM
 
+          gtk-update-icon-cache -f /usr/share/icons/WhiteSur-dark || true
           systemctl enable lightdm.service
           systemctl enable NetworkManager.service
           systemctl set-default graphical.target
           HOOK2
-          chmod +x config/hooks/live/0200-macos-theme.hook.chroot
+          chmod +x config/hooks/live/0200-system-setup.hook.chroot
 
           echo "==> [5/6] Pre-configuring macOS layout & Windows 11 app runner..."
           SKEL="config/includes.chroot/etc/skel"
@@ -244,82 +249,3 @@ jobs:
           D2
           cat <<'D3' > "$SKEL/.config/plank/dock1/launchers/xfce4-terminal.dockitem"
           [PlankDockItemPreferences]
-          Launcher=file:///usr/share/applications/xfce4-terminal.desktop
-          D3
-          cat <<'D4' > "$SKEL/.config/plank/dock1/launchers/win11-setup.dockitem"
-          [PlankDockItemPreferences]
-          Launcher=file:///usr/share/applications/win11-setup.desktop
-          D4
-
-          cat <<'WINSETUP' > config/includes.chroot/usr/local/bin/win11-setup
-          #!/bin/bash
-          set -euo pipefail
-          export WINEARCH=win64
-          export WINEPREFIX="$HOME/.wine"
-
-          zenity --info --title="Windows 11 App Layer" \
-            --text="Initializing Windows 11 compatibility environment (~/.wine).\nThis runs once and may take 1-2 minutes." &
-
-          wineboot --init
-          wineserver -w
-          winecfg /v win11 || winecfg /v win10
-          winetricks -q corefonts vcrun2022 || true
-
-          zenity --info --title="Windows 11 App Layer Ready" \
-            --text="Setup complete! Double-click any Windows .exe or .msi file to run it."
-          WINSETUP
-          chmod +x config/includes.chroot/usr/local/bin/win11-setup
-
-          cat <<'WINSHORT' > config/includes.chroot/usr/share/applications/win11-setup.desktop
-          [Desktop Entry]
-          Name=Win11 App Setup
-          Comment=Initialize Windows 11 Wine compatibility layer
-          Exec=/usr/local/bin/win11-setup
-          Icon=wine
-          Terminal=false
-          Type=Application
-          Categories=System;Utility;
-          WINSHORT
-
-          cat <<'WINEXEC' > config/includes.chroot/usr/share/applications/wine-exe.desktop
-          [Desktop Entry]
-          Name=Windows App Loader (Wine)
-          Exec=wine %f
-          Type=Application
-          Icon=wine
-          NoDisplay=true
-          MimeType=application/x-ms-dos-executable;application/x-msi;application/x-msdownload;
-          WINEXEC
-
-          cat <<'MIME' > "$SKEL/.config/mimeapps.list"
-          [Default Applications]
-          application/x-ms-dos-executable=wine-exe.desktop
-          application/x-msi=wine-exe.desktop
-          application/x-msdownload=wine-exe.desktop
-          MIME
-
-          echo "==> [6/6] Building ISO..."
-          lb build
-
-          ISO_FILE=$(ls -1 *.iso | head -n 1)
-          cp "$ISO_FILE" /out/macwin-os-amd64.iso
-          ls -lh /out/macwin-os-amd64.iso
-          INNEREOF
-          chmod +x inner-build.sh
-
-      - name: Build ISO inside Debian Bookworm container
-        run: |
-          mkdir -p out
-          docker run --rm --privileged \
-            -v "$PWD/inner-build.sh:/builder/inner-build.sh:ro" \
-            -v "$PWD/out:/out" \
-            debian:bookworm \
-            bash /builder/inner-build.sh
-
-      - name: Publish ISO to GitHub Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.0-${{ github.run_number }}
-          name: MacWin OS v1.0 (Build #${{ github.run_number }})
-          body: Bootable Debian 12 + WhiteSur macOS UI + Wine Windows 11 App Layer (BIOS + UEFI).
-          files: out/macwin-os-amd64.iso
